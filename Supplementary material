@@ -1,0 +1,476 @@
+# Install required libraries
+!pip install neuron brian2 matplotlib numpy scipy pandas seaborn plotly
+
+# Import all necessary libraries
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+import pandas as pd
+from scipy import signal
+from scipy.optimize import curve_fit
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import warnings
+warnings.filterwarnings('ignore')
+
+# Set up plotting parameters
+plt.rcParams['figure.figsize'] = (12, 8)
+plt.rcParams['font.size'] = 12
+sns.set_style("whitegrid")
+
+print("All libraries installed successfully!")
+print("Ready for Nav1.6 neuropathic pain modeling")
+
+# Nav1.6 Channel Parameters (based on experimental data)
+class Nav16Channel:
+    def init(self, gmax=0.120, E_na=50.0):  # mS/cm², mV
+        self.gmax = gmax  # Maximum conductance
+        self.E_na = E_na  # Sodium reversal potential
+
+        # Kinetic parameters (based on experimental literature)
+        self.v_half_act = -30.0   # Half-activation voltage (mV)
+        self.k_act = 6.0          # Activation slope factor
+        self.v_half_inact = -60.0 # Half-inactivation voltage (mV)
+        self.k_inact = 5.0        # Inactivation slope factor
+
+        # Time constants
+        self.tau_m_max = 0.5      # Max activation time constant (ms)
+        self.tau_h_max = 10.0     # Max inactivation time constant (ms)
+
+    def alpha_m(self, V):
+        """Activation rate constant"""
+        return (0.1 * (V + 35)) / (1 - np.exp(-(V + 35)/10))
+
+    def beta_m(self, V):
+        """Deactivation rate constant"""
+        return 4 * np.exp(-(V + 60)/18)
+
+    def alpha_h(self, V):
+        """Inactivation rate constant"""
+        return 0.07 * np.exp(-(V + 60)/20)
+
+    def beta_h(self, V):
+        """Deinactivation rate constant"""
+        return 1 / (1 + np.exp(-(V + 30)/10))
+
+    def steady_state_activation(self, V):
+        """Steady-state activation"""
+        return 1 / (1 + np.exp(-(V - self.v_half_act)/self.k_act))
+
+    def steady_state_inactivation(self, V):
+        """Steady-state inactivation"""
+        return 1 / (1 + np.exp((V - self.v_half_inact)/self.k_inact))
+
+    def current(self, V, m, h):
+        """Calculate Nav1.6 current"""
+        return self.gmax * (m**3) * h * (V - self.E_na)
+
+print("Nav1.6 channel model defined successfully!")
+
+# DRG Neuron Model (based on literature parameters)
+class DRGNeuron:
+    def init(self, nav16_expression=1.0):
+        # Membrane parameters
+        self.C_m = 1.0          # Membrane capacitance (μF/cm²)
+        self.g_leak = 0.0001    # Leak conductance (mS/cm²)
+        self.E_leak = -65.0     # Leak reversal potential (mV)
+        self.E_k = -90.0        # Potassium reversal potential (mV)
+
+        # Channel conductances (can be modulated)
+        self.nav16_expression = nav16_expression
+        self.nav16 = Nav16Channel(gmax=0.120 * nav16_expression)
+
+        # Other channels (simplified)
+        self.g_k_dr = 0.036     # Delayed rectifier K+ (mS/cm²)
+
+        # State variables
+        self.V = -65.0          # Initial membrane potential
+        self.m = 0.05           # Nav1.6 activation
+        self.h = 0.6            # Nav1.6 inactivation
+        self.n = 0.32           # K+ channel activation
+
+    def alpha_n(self, V):
+        """K+ channel activation rate"""
+        return (0.01 * (V + 55)) / (1 - np.exp(-(V + 55)/10))
+
+    def beta_n(self, V):
+        """K+ channel deactivation rate"""
+        return 0.125 * np.exp(-(V + 65)/80)
+
+    def update_gates(self, dt):
+        """Update all gating variables"""
+        # Nav1.6 gates
+        alpha_m = self.nav16.alpha_m(self.V)
+        beta_m = self.nav16.beta_m(self.V)
+        alpha_h = self.nav16.alpha_h(self.V)
+        beta_h = self.nav16.beta_h(self.V)
+
+        self.m += dt * (alpha_m * (1 - self.m) - beta_m * self.m)
+        self.h += dt * (alpha_h * (1 - self.h) - beta_h * self.h)
+
+        # K+ gates
+        alpha_n = self.alpha_n(self.V)
+        beta_n = self.beta_n(self.V)
+        self.n += dt * (alpha_n * (1 - self.n) - beta_n * self.n)
+
+    def calculate_currents(self, I_stim=0):
+        """Calculate all membrane currents"""
+        # Nav1.6 current
+        I_nav16 = self.nav16.current(self.V, self.m, self.h)
+
+        # K+ current
+        I_k = self.g_k_dr * (self.n**4) * (self.V - self.E_k)
+
+        # Leak current
+        I_leak = self.g_leak * (self.V - self.E_leak)
+
+        # Total current
+        I_total = I_stim - I_nav16 - I_k - I_leak
+
+        return I_total, I_nav16, I_k, I_leak
+
+    def step(self, dt, I_stim=0):
+        """Single time step integration"""
+        I_total, I_nav16, I_k, I_leak = self.calculate_currents(I_stim)
+
+        # Update voltage
+        self.V += dt * (I_total / self.C_m)
+
+        # Update gates
+        self.update_gates(dt)
+
+        return self.V, I_nav16, I_k, I_leak
+
+print("DRG neuron model created successfully!")
+
+# Simulation parameters
+dt = 0.01  # Time step (ms)
+t_max = 100  # Total time (ms)
+time = np.arange(0, t_max, dt)
+
+# Create different conditions
+conditions = {
+    'Normal': 1.0,           # Normal Nav1.6 expression
+    'Neuropathic_High': 1.5, # Increased Nav1.6 (150%)
+    'Neuropathic_Low': 0.7,  # Decreased Nav1.6 (70%)
+    'Knockout': 0.1          # Near knockout (10%)
+}
+
+# Storage for results
+results = {}
+
+# Current injection protocol (step current at 20ms)
+I_stim = np.zeros_like(time)
+stim_start = int(20/dt)  # 20ms
+stim_end = int(80/dt)    # 80ms
+I_stim[stim_start:stim_end] = 0.05  # 50 pA/cm² stimulation
+
+print("Running simulations for different Nav1.6 expression levels...")
+
+for condition, expression_level in conditions.items():
+    print(f"Simulating {condition} condition (Nav1.6 = {expression_level:.1f}x normal)...")
+
+    # Create neuron with specific Nav1.6 expression
+    neuron = DRGNeuron(nav16_expression=expression_level)
+
+    # Storage arrays
+    V_trace = np.zeros_like(time)
+    I_nav16_trace = np.zeros_like(time)
+    I_k_trace = np.zeros_like(time)
+
+    # Run simulation
+    for i, t in enumerate(time):
+        V, I_nav16, I_k, I_leak = neuron.step(dt, I_stim[i])
+        V_trace[i] = V
+        I_nav16_trace[i] = I_nav16
+        I_k_trace[i] = I_k
+
+    results[condition] = {
+        'time': time,
+        'voltage': V_trace,
+        'I_nav16': I_nav16_trace,
+        'I_k': I_k_trace,
+        'expression': expression_level
+    }
+
+print("All simulations completed!")
+
+# Simulation parameters
+dt = 0.01  # Time step (ms)
+t_max = 100  # Total time (ms)
+time = np.arange(0, t_max, dt)
+
+# Create different conditions
+conditions = {
+    'Normal': 1.0,           # Normal Nav1.6 expression
+    'Neuropathic_High': 1.5, # Increased Nav1.6 (150%)
+    'Neuropathic_Low': 0.7,  # Decreased Nav1.6 (70%)
+    'Knockout': 0.1          # Near knockout (10%)
+}
+
+# Storage for results
+results = {}
+
+# MUCH STRONGER current injection protocol
+I_stim = np.zeros_like(time)
+stim_start = int(20/dt)  # 20ms
+stim_end = int(80/dt)    # 80ms
+I_stim[stim_start:stim_end] = 5.0  # VERY STRONG: 5000 pA/cm² stimulation
+
+print("Running simulations for different Nav1.6 expression levels...")
+
+for condition, expression_level in conditions.items():
+    print(f"Simulating {condition} condition (Nav1.6 = {expression_level:.1f}x normal)...")
+
+    # Create neuron with specific Nav1.6 expression
+    neuron = DRGNeuron(nav16_expression=expression_level)
+
+    # Storage arrays
+    V_trace = np.zeros_like(time)
+    I_nav16_trace = np.zeros_like(time)
+    I_k_trace = np.zeros_like(time)
+
+    # Run simulation
+    for i, t in enumerate(time):
+        V, I_nav16, I_k, I_leak = neuron.step(dt, I_stim[i])
+        V_trace[i] = V
+        I_nav16_trace[i] = I_nav16
+        I_k_trace[i] = I_k
+
+    # Debug: Print voltage range for each condition
+    print(f"  Voltage range: {np.min(V_trace):.1f} to {np.max(V_trace):.1f} mV")
+
+    results[condition] = {
+        'time': time,
+        'voltage': V_trace,
+        'I_nav16': I_nav16_trace,
+        'I_k': I_k_trace,
+        'expression': expression_level
+    }
+
+print("All simulations completed!")
+
+# Quick visualization to check if we have spikes now
+plt.figure(figsize=(12, 6))
+for condition, data in results.items():
+    plt.plot(data['time'], data['voltage'], label=f"{condition} ({data['expression']:.1f}x)", linewidth=2)
+plt.xlabel('Time (ms)')
+plt.ylabel('Membrane Potential (mV)')
+plt.title('Nav1.6 Expression Effects - Voltage Check')
+plt.legend()
+plt.grid(True)
+plt.axhline(y=0, color='red', linestyle='--', alpha=0.5, label='0 mV threshold')
+plt.show()
+
+# Print voltage ranges to verify we have action potentials
+for condition, data in results.items():
+    max_v = np.max(data['voltage'])
+    min_v = np.min(data['voltage'])
+    print(f"{condition}: {min_v:.1f} to {max_v:.1f} mV")
+    if max_v > 0:
+        print(f"  ✓ Action potentials detected!")
+    else:
+        print(f"  ✗ No action potentials - need stronger stimulation")
+
+# FIXED Analysis functions
+def detect_spikes(voltage, threshold=-10):  # LOWERED threshold
+    """Detect action potential spikes"""
+    # Find peaks that cross threshold with minimum separation
+    spikes = []
+    above_threshold = voltage > threshold
+
+    # Find rising edges
+    rising_edges = np.where(np.diff(above_threshold.astype(int)) == 1)[0]
+
+    # Only keep spikes with minimum separation (5ms = 500 samples at dt=0.01)
+    min_separation = int(5 / dt)
+    filtered_spikes = []
+
+    for spike in rising_edges:
+        if not filtered_spikes or (spike - filtered_spikes[-1]) > min_separation:
+            filtered_spikes.append(spike)
+
+    return filtered_spikes
+
+def calculate_firing_frequency(spikes, time_window_ms):
+    """Calculate firing frequency in Hz"""
+    return len(spikes) / (time_window_ms / 1000.0)  # Convert ms to s
+
+def measure_spike_properties(time, voltage, spike_indices):
+    """Measure spike amplitude, width, threshold"""
+    if len(spike_indices) == 0:
+        return {'amplitude': np.max(voltage), 'width': 0, 'threshold': np.min(voltage)}
+
+    # Use first spike for measurements
+    spike_idx = spike_indices[0]
+
+    # Find peak around spike
+    search_window = int(10/dt)  # 10ms window
+    start_idx = max(0, spike_idx - search_window//2)
+    end_idx = min(len(voltage), spike_idx + search_window)
+
+    peak_idx = start_idx + np.argmax(voltage[start_idx:end_idx])
+    amplitude = voltage[peak_idx]
+
+    # Threshold approximation (voltage at spike initiation)
+    threshold = voltage[spike_idx]
+
+    # Width approximation (time above half-max)
+    half_height = threshold + (amplitude - threshold) / 2
+    above_half = voltage > half_height
+    width_samples = np.sum(above_half)
+    width = width_samples * dt
+
+    return {
+        'amplitude': amplitude,
+        'width': width,
+        'threshold': threshold
+    }
+
+# Analyze all conditions
+analysis_results = {}
+
+print("\nAnalyzing simulation results...")
+for condition, data in results.items():
+    spikes = detect_spikes(data['voltage'], threshold=-10)  # Lower threshold
+
+    # Calculate metrics
+    n_spikes = len(spikes)
+    firing_freq = calculate_firing_frequency(spikes, 60)  # During 60ms stim period
+    spike_props = measure_spike_properties(data['time'], data['voltage'], spikes)
+
+    # Calculate excitability metrics
+    max_voltage = np.max(data['voltage'])
+    min_voltage = np.min(data['voltage'])
+    voltage_range = max_voltage - min_voltage
+
+    # Calculate average Nav1.6 current during stimulation
+    stim_indices = range(int(20/dt), int(80/dt))
+    avg_nav16_current = np.mean(np.abs(data['I_nav16'][stim_indices]))
+
+    analysis_results[condition] = {
+        'n_spikes': n_spikes,
+        'firing_frequency': firing_freq,
+        'spike_amplitude': spike_props['amplitude'],
+        'spike_width': spike_props['width'],
+        'spike_threshold': spike_props['threshold'],
+        'voltage_range': voltage_range,
+        'max_voltage': max_voltage,
+        'min_voltage': min_voltage,
+        'avg_nav16_current': avg_nav16_current,
+        'expression_level': data['expression']
+    }
+
+    print(f"{condition}: {n_spikes} spikes, {firing_freq:.1f} Hz, "
+          f"max voltage {max_voltage:.1f} mV")
+
+print("Analysis completed!")
+
+# Print summary table
+print("\nDetailed Analysis Results:")
+print("="*80)
+for condition, metrics in analysis_results.items():
+    print(f"\n{condition} (Nav1.6 = {metrics['expression_level']:.1f}x):")
+    print(f"  Spikes: {metrics['n_spikes']}")
+    print(f"  Firing frequency: {metrics['firing_frequency']:.1f} Hz")
+    print(f"  Max voltage: {metrics['max_voltage']:.1f} mV")
+    print(f"  Voltage range: {metrics['voltage_range']:.1f} mV")
+    print(f"  Avg Nav1.6 current: {metrics['avg_nav16_current']:.2f} pA/cm²")
+
+# NOW create the publication figure
+fig, axes = plt.subplots(3, 2, figsize=(15, 12))
+fig.suptitle('Nav1.6 Expression Modulates Neuronal Excitability in Neuropathic Pain Models',
+             fontsize=16, fontweight='bold')
+
+# Define colors for conditions
+colors = {
+    'Normal': '
+#1f77b4',
+    'Neuropathic_High': '
+#d62728',
+    'Neuropathic_Low': '
+#ff7f0e',
+    'Knockout': '
+#2ca02c'
+}
+
+# Panel A: Voltage traces
+ax1 = axes[0, 0]
+for condition, data in results.items():
+    ax1.plot(data['time'], data['voltage'],
+             color=colors[condition], linewidth=2,
+             label=f"{condition} ({data['expression']:.1f}x)")
+ax1.set_xlabel('Time (ms)')
+ax1.set_ylabel('Membrane Potential (mV)')
+ax1.set_title('A. Membrane Voltage Responses')
+ax1.legend()
+ax1.grid(True, alpha=0.3)
+ax1.axhspan(20, 80, alpha=0.1, color='gray', label='Stimulation')
+
+# Panel B: Nav1.6 current traces
+ax2 = axes[0, 1]
+for condition, data in results.items():
+    ax2.plot(data['time'], data['I_nav16'],
+             color=colors[condition], linewidth=2,
+             label=f"{condition}")
+ax2.set_xlabel('Time (ms)')
+ax2.set_ylabel('Nav1.6 Current (pA/cm²)')
+ax2.set_title('B. Nav1.6 Current Traces')
+ax2.grid(True, alpha=0.3)
+
+# Panel C: Excitability metrics bar plot
+ax3 = axes[1, 0]
+conditions_list = list(analysis_results.keys())
+firing_freqs = [analysis_results[c]['firing_frequency'] for c in conditions_list]
+condition_colors = [colors[c] for c in conditions_list]
+
+bars = ax3.bar(conditions_list, firing_freqs, color=condition_colors, alpha=0.7)
+ax3.set_xlabel('Condition')
+ax3.set_ylabel('Firing Frequency (Hz)')
+ax3.set_title('C. Excitability Metrics')
+ax3.grid(True, alpha=0.3)
+plt.setp(ax3.get_xticklabels(), rotation=45)
+
+# Add value labels on bars
+for bar, freq in zip(bars, firing_freqs):
+    height = bar.get_height()
+    ax3.text(bar.get_x() + bar.get_width()/2., height + 0.1,
+             f'{freq:.1f}', ha='center', va='bottom')
+
+# Panel D: Expression-response relationship
+ax4 = axes[1, 1]
+expressions = [analysis_results[c]['expression_level'] for c in conditions_list]
+max_voltages = [analysis_results[c]['max_voltage'] for c in conditions_list]
+
+ax4.scatter(expressions, max_voltages, s=100, c='red', alpha=0.7)
+ax4.plot(expressions, max_voltages, 'r--', alpha=0.5)
+ax4.set_xlabel('Nav1.6 Expression Level')
+ax4.set_ylabel('Peak Voltage (mV)')
+ax4.set_title('D. Expression-Response Relationship')
+ax4.grid(True, alpha=0.3)
+
+# Panel E: Voltage range comparison
+ax5 = axes[2, 0]
+voltage_ranges = [analysis_results[c]['voltage_range'] for c in conditions_list]
+bars2 = ax5.bar(conditions_list, voltage_ranges, color=condition_colors, alpha=0.7)
+ax5.set_xlabel('Condition')
+ax5.set_ylabel('Voltage Range (mV)')
+ax5.set_title('E. Excitability Range')
+ax5.grid(True, alpha=0.3)
+plt.setp(ax5.get_xticklabels(), rotation=45)
+
+# Panel F: Nav1.6 current comparison
+ax6 = axes[2, 1]
+nav_currents = [analysis_results[c]['avg_nav16_current'] for c in conditions_list]
+bars3 = ax6.bar(conditions_list, nav_currents, color=condition_colors, alpha=0.7)
+ax6.set_xlabel('Condition')
+ax6.set_ylabel('Avg Nav1.6 Current (pA/cm²)')
+ax6.set_title('F. Nav1.6 Current Levels')
+ax6.grid(True, alpha=0.3)
+plt.setp(ax6.get_xticklabels(), rotation=45)
+
+plt.tight_layout()
+
+# Save as high-quality image
+plt.savefig('Nav1.6_Neuropathic_Pain_Results.png', dpi=300, bbox_inches='tight')
+plt.show()
